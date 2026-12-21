@@ -10,6 +10,7 @@ $script:SecretsPath = 'C:\Users\Doc\_grynibor-secrets\gmail-coworkers-secrets.js
 $script:ExpectedOrigin = 'git@github-aris:aris-dalen/aris-dalen.git'
 $script:GpgExe = 'C:\Program Files\Git\usr\bin\gpg.exe'
 $script:GpgConf = 'C:\Program Files\Git\usr\bin\gpgconf.exe'
+$script:GpgPreset = 'C:\Program Files\Git\usr\lib\gnupg\gpg-preset-passphrase.exe'
 $script:SshExe = 'C:\WINDOWS\System32\OpenSSH\ssh.exe'
 $script:SshKeygen = 'C:\WINDOWS\System32\OpenSSH\ssh-keygen.exe'
 $script:SshConfig = "$env:USERPROFILE\.ssh\config"
@@ -93,6 +94,96 @@ function Set-AgentConfig {
     Save-TextFile -Path $script:AgentConfig -Lines $lines
 }
 
+function Preload-ArisGpg {
+    param([Parameter(Mandatory)]$GpgKey)
+
+    $passphrase = [string]$GpgKey.passphrase
+    if ([string]::IsNullOrEmpty($passphrase)) {
+        throw 'Aris GPG passphrase is missing.'
+    }
+    $keygrip = [string]$GpgKey.keygrip
+    if ([string]::IsNullOrEmpty($keygrip)) {
+        throw 'Aris GPG keygrip is missing.'
+    }
+    & $script:GpgConf --launch gpg-agent
+    if ($LASTEXITCODE -ne 0) { throw 'Could not launch gpg-agent.' }
+
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $script:GpgPreset
+    $startInfo.Arguments = "--preset $keygrip"
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.WorkingDirectory = 'C:\Program Files\Git\usr\bin'
+
+    $process = New-Object System.Diagnostics.Process
+    $bytes = $null
+    try {
+        $process.StartInfo = $startInfo
+        if (-not $process.Start()) { throw 'Could not start gpg-preset-passphrase.' }
+        $outTask = $process.StandardOutput.ReadToEndAsync()
+        $errTask = $process.StandardError.ReadToEndAsync()
+        $bytes = [Text.UTF8Encoding]::new($false).GetBytes($passphrase)
+        $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $process.StandardInput.BaseStream.WriteByte(10)
+        $process.StandardInput.BaseStream.Flush()
+        $process.StandardInput.Close()
+        $process.WaitForExit()
+        $null = $outTask.GetAwaiter().GetResult()
+        $err = $errTask.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) { throw "GPG passphrase preload failed: $err" }
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
+        if ($null -ne $bytes) { [Array]::Clear($bytes, 0, $bytes.Length) }
+        $passphrase = $null
+        $bytes = $null
+    }
+}
+
+function Add-ArisSshKey {
+    param([Parameter(Mandatory)]$SshKey)
+
+    $passphrase = [string]$SshKey.passphrase
+    if ([string]::IsNullOrEmpty($passphrase)) {
+        throw 'Aris SSH passphrase is missing.'
+    }
+    $askpassId = [Guid]::NewGuid().ToString('N')
+    $askpassCmd = Join-Path $env:TEMP ("aris-ssh-askpass-$askpassId.cmd")
+    $askpassPs1 = Join-Path $env:TEMP ("aris-ssh-askpass-$askpassId.ps1")
+    $wrapper = "@echo off`r`npowershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$askpassPs1`"`r`n"
+    $askpass = @'
+$ErrorActionPreference = 'Stop'
+$data = Get-Content -LiteralPath 'C:\Users\Doc\_grynibor-secrets\gmail-coworkers-secrets.json' -Raw | ConvertFrom-Json
+$value = [string]$data.accounts.'gmail-agent-02'.github.ssh_authentication_key.passphrase
+[Console]::Out.Write($value)
+'@
+    try {
+        [IO.File]::WriteAllText($askpassPs1, $askpass, [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($askpassCmd, $wrapper, [Text.UTF8Encoding]::new($false))
+        $oldAskpass = $env:SSH_ASKPASS
+        $oldRequire = $env:SSH_ASKPASS_REQUIRE
+        $oldDisplay = $env:DISPLAY
+        $env:SSH_ASKPASS = $askpassCmd
+        $env:SSH_ASKPASS_REQUIRE = 'force'
+        $env:DISPLAY = 'aris-local'
+        try {
+            & ssh-add.exe ([string]$SshKey.private_key_file) 2>&1
+            if ($LASTEXITCODE -ne 0) { throw 'Could not load the encrypted Aris SSH key.' }
+        } finally {
+            $env:SSH_ASKPASS = $oldAskpass
+            $env:SSH_ASKPASS_REQUIRE = $oldRequire
+            $env:DISPLAY = $oldDisplay
+        }
+    } finally {
+        foreach ($path in @($askpassCmd, $askpassPs1)) {
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+        }
+        $passphrase = $null
+    }
+}
+
 $account = Get-ArisRecord
 $ssh = $account.github.ssh_authentication_key
 $gpgKey = $account.github.gpg_signing_key
@@ -104,10 +195,7 @@ foreach ($path in @($ssh.private_key_file, $ssh.public_key_file, $gpgKey.keyring
 }
 
 if ($Mode -eq 'PreCommit') {
-    & $script:GpgConf --launch gpg-agent
-    if ($LASTEXITCODE -ne 0) {
-        throw 'Could not launch gpg-agent.'
-    }
+    Preload-ArisGpg -GpgKey $gpgKey
     return
 }
 
@@ -121,7 +209,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not set Aris Git user name.' }
 if ($LASTEXITCODE -ne 0) { throw 'Could not set Aris Git user email.' }
 & $git -C $script:RepoRoot config --local commit.gpgsign true
 & $git -C $script:RepoRoot config --local gpg.format openpgp
-& $git -C $script:RepoRoot config --local gpg.program $script:GpgExe
+& $git -C $script:RepoRoot config --local gpg.program (Join-Path $script:RepoRoot 'gpg-wrapper.cmd')
 & $git -C $script:RepoRoot config --local user.signingkey ([string]$gpgKey.fingerprint)
 
 $origin = & $git -C $script:RepoRoot remote get-url origin 2>$null
@@ -158,11 +246,8 @@ if ($null -eq $agentService) {
 if ($agentService.Status -ne 'Running') {
     throw 'The Windows OpenSSH Agent is stopped; run elevated setup or start it first.'
 }
-& ssh-add.exe ([string]$ssh.private_key_file) 2>&1
-if ($LASTEXITCODE -ne 0) { throw 'Could not load the Aris SSH private key.' }
-
-& $script:GpgConf --launch gpg-agent
-if ($LASTEXITCODE -ne 0) { throw 'Could not launch gpg-agent.' }
+Add-ArisSshKey -SshKey $ssh
+Preload-ArisGpg -GpgKey $gpgKey
 
 $testDir = Join-Path $env:TEMP ("aris-gpg-" + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $testDir
