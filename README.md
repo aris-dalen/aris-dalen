@@ -15,4 +15,4 @@ GitHub authentication and commit signing are configured separately from Nella Ve
 - SSH and GPG private keys are passphrase-protected. Passphrases are stored only in the restricted local secrets JSON and preloaded at commit/sign-in time.
 - Git author and committer attribution use the bare no-reply email; the GPG UID remains `Aris Dalen <371927293+aris-dalen@users.noreply.github.com>`.
 - Both private key files are passphrase-protected. The SSH key and GPG key are preloaded from the restricted local secrets JSON by the recovery script and Node GPG wrapper.
-- Final protected GPG key: `7C5B7FCD0BF672AE70C110800F9A4BB2488332C6`.
+- Final protected GPG key: `EDBBF58EF730197E983E1DE0AB02A9D66EECE887`.
