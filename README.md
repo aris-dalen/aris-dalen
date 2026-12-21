@@ -12,3 +12,4 @@ GitHub authentication and commit signing are configured separately from Nella Ve
 - SSH alias: `github-aris`
 - GPG signing identity: `371927293+aris-dalen@users.noreply.github.com`
 - SSH and GPG public keys are registered on the `aris-dalen` account.
+- Git author and committer attribution use the bare no-reply email; the GPG UID remains `Aris Dalen <371927293+aris-dalen@users.noreply.github.com>`.
